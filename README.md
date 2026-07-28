@@ -1,4 +1,4 @@
-# Image CDN
+# SnapCDN
 
 A CDN-backed image delivery service. Uploads are validated by their magic bytes,
 deduplicated by content hash, stored on Cloudflare R2, and streamed back through
@@ -27,8 +27,7 @@ itself can never see.
 > troubleshooting. This file covers architecture and the reasoning behind it.
 >
 > **Deploying?** [DEPLOY_VERCEL_RENDER.md](DEPLOY_VERCEL_RENDER.md) — client on
-> Vercel, everything else in one Render container. [DEPLOYMENT.md](DEPLOYMENT.md)
-> covers the self-hosted VPS alternative.
+> Vercel, everything else in one Render container.
 
 ---
 
@@ -78,6 +77,341 @@ created for.
 
 ---
 
+## System architecture
+
+SnapCDN is three tiers of request handling — client, edge, origin — over three
+backing services the origin owns outright: MongoDB for metadata, Cloudflare R2
+for bytes, Clerk for identity. Everything below expands one of those.
+
+### Component topology
+
+```
+                         ┌───────────────────────────────────┐
+                         │             BROWSER               │
+                         │                                   │
+                         │  React 19 SPA        <img src=…>  │
+                         │  Bearer <clerk jwt>  no auth hdr  │
+                         └────────┬─────────────────┬────────┘
+                                  │ /api/*          │ /img/:id?w=&h=&format=&q=
+                                  │ (JSON, authed)  │ (open — the CDN surface)
+                                  ▼                 ▼
+  ┌──────────────────────────────────────────────────────────────────────────┐
+  │  EDGE — Nginx  proxy_cache                                   :8090 / :80 │
+  │                                                                          │
+  │   location /              location /img/                                 │
+  │   ├ proxy_cache off       ├ proxy_cache img_cache   (2g, inactive 30d)   │
+  │   ├ request buffering off ├ key = $scheme$method$host$uri$is_args$args   │
+  │   └ X-Edge-Cache: BYPASS  ├ proxy_cache_lock       (stampede guard)      │
+  │                           ├ proxy_cache_revalidate (304 on expiry)       │
+  │                           ├ proxy_cache_use_stale  (+ background update) │
+  │                           └ X-Edge-Cache: HIT | MISS | EXPIRED           │
+  │                                                                          │
+  │   No proxy_cache_valid, no proxy_ignore_headers — lifetime comes only    │
+  │   from the origin's Cache-Control. That is what keeps private assets off │
+  │   this disk without the edge knowing anything about ownership.           │
+  └───────────┬──────────────────────────────────────────────────▲───────────┘
+              │ forwarded only on a MISS                         │ access.log
+              │ X-Forwarded-For: $remote_addr (overwritten)      │ (shared vol)
+              ▼                                                  │
+  ┌───────────────────────────────────────────────────────────────┴──────────┐
+  │  ORIGIN — Express 5 (ESM) on Node 20                             :8787   │
+  │                                                                          │
+  │   routes ▸ middleware ▸ controllers ▸ services ▸ models                  │
+  │                                                                          │
+  │   clerkSession + resolveOwner   the entire trust boundary                │
+  │   rateLimit                     per-IP caps on uploads and /img          │
+  │   upload (multer, memory)       10MB cap, buffered to hash and sniff     │
+  │   singleflight                  one transform per cold key per process   │
+  │   edgeLogIngester               polls the edge log for EDGE_HIT rows     │
+  └───┬────────────────┬──────────────────┬──────────────────┬───────────────┘
+      │                │                  │                  │
+      ▼                ▼                  ▼                  ▼
+ ┌─────────┐   ┌───────────────┐   ┌──────────────┐   ┌──────────────┐
+ │  sharp  │   │    MongoDB    │   │ Cloudflare R2│   │    Clerk     │
+ │ libvips │   │               │   │              │   │              │
+ │ decode  │   │ Asset         │   │ originals/   │   │ session      │
+ │ resize  │   │ Variant       │   │ variants/    │   │ tokens,      │
+ │ encode  │   │ RequestLog    │   │ (private     │   │ verified     │
+ │         │   │  (30d TTL)    │   │  bucket)     │   │  server-side │
+ └─────────┘   └───────────────┘   └──────────────┘   └──────────────┘
+```
+
+### What each component owns
+
+| Component | Owns | Deliberately does not |
+| --- | --- | --- |
+| **React SPA** | Upload UX, transform playground, dashboard rendering | Hold any secret — only `VITE_`-prefixed vars reach the bundle |
+| **Nginx edge** | URL-keyed response cache, stampede locking, stale-while-revalidate, `X-Forwarded-For` normalization | Decide TTLs, know about owners, cache errors, cache `/api/*` |
+| **Express origin** | Validation, dedupe, authorization, transforms, variant bookkeeping, purge, analytics | Buffer delivery bodies, trust `Content-Type`, trust client-supplied identity |
+| **sharp** | Decode, EXIF rotate, resize `fit: inside`, re-encode | Upscale past the original's dimensions |
+| **MongoDB** | Asset/Variant metadata, request logs, uniqueness constraints | Store image bytes |
+| **Cloudflare R2** | Original bytes and every derived rendition | Serve traffic directly — the bucket stays private |
+| **Clerk** | Issuing and signing session tokens | Authorize anything; the origin maps `userId` → `ownerId` itself |
+
+### Delivery path — `GET /img/:id?w=800&format=webp`
+
+The hot path, in the order the checks actually run.
+
+```
+ ①  Browser HTTP cache        Cache-Control: immutable → no request at all
+     │ miss
+ ②  Nginx  proxy_cache        key = full URL
+     │ miss                   HIT → answered from disk, origin never contacted
+     ▼
+ ③  Express  /img/:id
+     ├─ transformRateLimit     per-IP, counted only because it got this far
+     ├─ isUuid(id)             malformed → 404
+     ├─ parseTransformParams   → { w, h, format, q, canonical, hash } or 400
+     │                           validated BEFORE the DB lookup
+     ├─ getActiveAsset(id)     Mongo: { assetId, status: 'active' } → 404
+     ├─ if asset.isPrivate     owner session? else assertValidSignature()
+     │                           no sig → 404   bad/expired sig → 403
+     ▼
+ ④  Variant lookup            Mongo: { assetId, transformHash }
+     │ found → X-Cache: HIT   stream from R2, recordHit(), done
+     │ miss
+     ▼
+ ⑤  singleflight(assetId:hash)  concurrent callers join one promise
+     ├─ re-check inside the flight (a queued caller must not redo the work)
+     ├─ getObjectBuffer(originalKey)      R2 read, whole buffer — sharp needs it
+     ├─ runTransform()                    rotate → resize → toFormat
+     ├─ putObject(variants/<id>/<hash>)   R2 write
+     └─ Variant.create()                  duplicate key → the winner's row
+     ▼
+ ⑥  Respond                   X-Cache: MISS, ETag: "<transformHash>",
+                              Cache-Control: public, max-age=31536000, immutable
+                              (private → private, no-store + Vary)
+     └─ res.on('finish') → recordRequest({ cacheResult, latencyMs, bytes })
+```
+
+Two details that shape the whole path. The clock starts at request entry, not
+at step ⑥, so a cold sharp encode is not reported as a millisecond. And on a
+MISS the freshly encoded buffer is returned alongside the record, so the origin
+serves the bytes it just produced instead of reading back what it wrote.
+
+### Upload path — `POST /api/assets`
+
+```
+  multipart/form-data
+     │
+     ├─ requireOwner        no Clerk session → 401 (before anything is buffered)
+     ├─ uploadRateLimit     per-IP → 429     (also before buffering)
+     ├─ multer memory       > MAX_UPLOAD_BYTES → 413
+     ▼
+  inspectImage(buffer)
+     ├─ file-type           magic bytes decide the type — never Content-Type,
+     │                      never the filename extension
+     ├─ allowlist check     not jpeg/png/webp/gif/avif → 415
+     └─ image-size          parses the header for real dimensions → 415 / 413
+                            (catches a text file that merely starts with "GIF")
+     ▼
+  sha256(buffer)
+     ▼
+  Asset.findOne({ ownerId, contentHash, status: 'active' })
+     │ hit  → reconcileVisibility()  private upload onto a public asset
+     │        escalates it and purges every cached copy → 200 { deduped: true }
+     │ miss
+     ▼
+  assertWithinQuota()      after dedupe, so re-uploading bytes you hold is free
+     ▼
+  putObject(originals/<uuid>.<ext>)   R2
+     ▼
+  Asset.create()           unique partial index on { ownerId, contentHash }
+     └─ duplicate key → delete the object just written, return the winner
+     ▼
+  201 { assetId, url, mimeType, sizeBytes, width, height, isPrivate }
+```
+
+### The three caches
+
+They are independent and answer different questions. Being able to say which
+one answered, and why, is most of what this project is for.
+
+| Layer | Question it answers | Key | On a hit | Invalidated by |
+| --- | --- | --- | --- | --- |
+| Browser | "do I already have these bytes?" | URL | no request leaves the machine | `max-age` expiry only |
+| Nginx edge | "have I served this exact URL?" | `$scheme$method$host$uri$args` | origin, Mongo, R2 and sharp all idle | origin unlinking the cache file |
+| Variant store | "has this rendition ever been produced?" | `{ assetId, transformHash }` | one R2 read, no sharp | purge / delete |
+
+A miss at the edge is cheap when the variant store hits — an eviction costs a
+byte range from R2, not a re-encode. That is precisely why the origin keeps its
+own cache instead of trusting the edge to be the only one.
+
+### Data model
+
+```
+Asset ── originals, soft-deleted ─────────────────────────────────────
+  assetId        uuid, unique
+  ownerId        Clerk userId
+  contentHash    sha256 — the dedupe key, and the original's ETag
+  originalKey    r2: originals/<uuid>.<ext>
+  mimeType, sizeBytes, width, height
+  isPrivate      bool
+  status         active | deleted
+
+  ◇ unique partial { ownerId, contentHash } where status: 'active'
+      serves the dedupe lookup AND settles the concurrent-upload race
+  ◇ index { ownerId, status, createdAt }
+
+        │
+        │  one asset, many renditions — cascade purged on delete
+        ▼
+
+Variant ── renditions, hard-deleted ──────────────────────────────────
+  assetId        → Asset.assetId
+  transformHash  sha256(canonical)[0..16] — also the variant's ETag
+  storageKey     r2: variants/<assetId>/<hash>.<ext>
+  mimeType, sizeBytes, width, height
+  hitCount, lastAccessedAt      recorded for a future LRU sweep
+
+  ◇ unique { assetId, transformHash }  the cache lookup and the race guard
+  ◇ index  { lastAccessedAt }
+
+RequestLog ── one row per delivery ───────────────────────────────────
+  assetId, transformHash        no ownerId — see below
+  cacheResult    EDGE_HIT | ORIGIN_HIT | MISS      ← cost, not layer
+  bytesServed, latencyMs, timestamp
+
+  ◇ index { timestamp } TTL 30d — retention that means something
+  ◇ index { assetId, timestamp }
+```
+
+`transformHash` is the load-bearing identifier: it is the variant's identity,
+its cache key, and its ETag simultaneously. That triple duty is only valid
+because originals are immutable, which makes `assetId` + params fully
+deterministic.
+
+Note what `RequestLog` does *not* carry: an owner. Edge-hit rows are recovered
+from Nginx's access log, which has no idea who owns anything — so `/api/stats`
+resolves the caller's asset ids first and filters on those.
+
+### Trust boundaries
+
+```
+  ┌── untrusted ────────────────────────────────────────────────┐
+  │  request body · Content-Type · filename · query params      │
+  │  X-Forwarded-For · Authorization header · sig / exp         │
+  └──────────────────────────┬──────────────────────────────────┘
+                             │
+     ┌───────────────────────┴────────────────────────┐
+     │  crossings, each with exactly one gatekeeper   │
+     ├────────────────────────────────────────────────┤
+     │  identity      middleware/owner.js             │
+     │                Clerk-verified userId → ownerId │
+     │                no fallback owner, ever         │
+     │  file type     services/imageService.js        │
+     │                magic bytes, then header parse  │
+     │  transforms    services/transformService.js    │
+     │                allowlist + range, else 400     │
+     │  private URLs  services/signingService.js      │
+     │                HMAC over id + params + expiry  │
+     │  client IP     app.js trust proxy = hop count  │
+     │                + edge overwrites XFF           │
+     └────────────────────────────────────────────────┘
+```
+
+`middleware/owner.js` is the only place identity is established, so it is the
+whole of the trust boundary — everything downstream reads `req.ownerId` and
+nothing else. `app.set('trust proxy', <hops>)` and the edge's
+`X-Forwarded-For: $remote_addr` are two halves of one control: with either
+missing, a caller forges its own IP and the rate limits evaporate.
+
+### Analytics pipeline
+
+The origin is structurally blind to its own cache hits, so logs come from two
+deliberately non-overlapping sources.
+
+```
+   edge HIT ─────────────────►  Nginx access.log  ──┐
+   (never reaches Express)      (shared volume)     │  poll every 5s
+                                                    ▼
+   edge MISS ──► Express ──► res.on('finish') ──► RequestLog ──► /api/stats
+                             ORIGIN_HIT | MISS      (30d TTL)     $facet
+                                                                    │
+                                                                    ▼
+                                                            Dashboard (recharts)
+                                                            scoped to ownerId
+```
+
+The ingester parses only `cache=HIT` lines — everything else already reached
+Express and was logged there — and re-derives the transform hash from the query
+string with the same parser the delivery path uses, so edge rows join cleanly
+against variant rows.
+
+### Invalidation
+
+Open-source Nginx has no purge directive, so the origin deletes cache files
+itself, matching on the plaintext `KEY:` line inside each one.
+
+```
+  POST /api/assets/:id/purge
+        │
+        ├─ purgeVariantsForAsset()   R2 objects, then Mongo rows
+        │
+        └─ purgeAssetFromEdge()      walk EDGE_CACHE_DIR
+                                     read first 2KB of each file
+                                     KEY: httpGET…/img/<assetId>?w=200&…
+                                     unlink every match
+                                     → { supported, purged, scanned }
+```
+
+Scanning rather than computing the filename is deliberate: the cache key holds
+the *raw* query string, so one variant occupies several entries and enumerating
+the permutations is impossible. Matching on the asset id catches all of them.
+
+### Deployment topology
+
+**Local — `docker compose up`.** Three containers, two shared volumes. The
+origin runs as uid 101 (the Nginx worker's uid) so it can unlink cache files
+Nginx created `0600`.
+
+```
+   :8090 ──► edge (nginx:1.27-alpine) ──► api (node:20) ──► mongo:8
+                     │                      │                 │
+                     ├── edge-cache ────────┤        mongo-data (volume)
+                     └── edge-logs ─────────┘
+                         (ro on the api side)
+
+   :8787 ──► api, bound to 127.0.0.1 only — anything that reaches the
+             origin directly can forge X-Forwarded-For
+```
+
+**Production — Vercel + Render.** A Render disk attaches to a single service,
+so Nginx and Express share one container rather than one volume.
+
+```
+   Browser ──► Vercel   static React build
+           └─► Render   one container: nginx ──► node ──► sharp
+                                                  │
+                                                  ├──► MongoDB Atlas
+                                                  └──► Cloudflare R2
+```
+
+One container also removes the uid juggling — same user, so purging works with
+no extra configuration. See
+[DEPLOY_VERCEL_RENDER.md](DEPLOY_VERCEL_RENDER.md).
+
+### Code layering
+
+```
+  routes/        mount paths, attach middleware, nothing else
+     ▼
+  middleware/    owner (trust boundary) · rateLimit · upload · errorHandler
+     ▼
+  controllers/   parse HTTP in, shape HTTP out, set headers
+     ▼
+  services/      all the logic — callable with no request object
+     ▼
+  models/        persistence and indexes only
+```
+
+Services never touch `req` or `res`, which is what makes `assetService.create`
+usable from `scripts/seed-demo-data.mjs` and from a future ingest worker without
+faking a request. Controllers hold no logic beyond translating between HTTP and
+a service call.
+
+---
+
 ## Stack
 
 | Layer     | Choice                                       |
@@ -98,7 +432,6 @@ created for.
 .
 ├── GETTING_STARTED.md    step-by-step setup and usage
 ├── DEPLOY_VERCEL_RENDER.md  deploying to Vercel + Render
-├── DEPLOYMENT.md         self-hosted VPS alternative
 ├── .env.example          Shared env for both apps — copy to .env
 ├── .gitattributes        pins LF endings — the .sh and nginx.conf run on Linux
 ├── docker-compose.yml    mongo + origin + edge, one command (local)
@@ -151,12 +484,6 @@ created for.
         └── components/           Dropzone, UploadResult, TransformPlayground,
                                   StatTile, StorageSplit, ChunkErrorBoundary
 ```
-
-Controllers parse and shape HTTP. Services hold the logic and are callable
-without a request object. Models know only about persistence.
-
-`middleware/owner.js` is worth singling out: it is the only place identity is
-established, so it is the whole of the trust boundary.
 
 ---
 
@@ -540,32 +867,8 @@ Liveness plus Mongo connection state.
 
 ## How the caching flow works
 
-There are **three caches**, and the thing worth being able to explain is that
-they are independent and answer different questions.
-
-```
-                    ┌── browser HTTP cache ── obeys Cache-Control/ETag
-                    │
-GET /img/<id>?w=800&format=webp
-                    │
-              ┌─────▼─────┐
-              │   Nginx   │  edge cache — keyed on the full URL
-              │  :8090    │  "have I served this exact URL before?"
-              └─────┬─────┘
-                    │ only on a miss
-              ┌─────▼─────┐
-              │  Express  │  variant cache — keyed on the transform hash
-              │  :8787    │  "has this rendition ever been produced?"
-              └─────┬─────┘
-                    │ only on a miss
-              ┌─────▼─────┐
-              │   sharp   │  the expensive part: decode, resize, re-encode
-              └─────┬─────┘
-                    │
-              ┌─────▼─────┐
-              │    R2     │  originals + stored variants
-              └───────────┘
-```
+The [three caches](#the-three-caches) are laid out above; this is what happens
+request by request, and why each layer is configured the way it is.
 
 ### Request by request
 
@@ -950,81 +1253,7 @@ container unhealthy, and stopped the edge from starting at all.
 
 ---
 
-## Architecture summary
-
-For the portfolio writeup — the whole system in one pass.
-
-```
-Browser ──► Nginx edge ──► Express origin ──► MongoDB   (metadata, variants, logs)
-            proxy_cache        │              Cloudflare R2  (originals, renditions)
-                               ├──► sharp     (resize / re-encode)
-                               └──► Clerk     (session verification)
-```
-
-**Upload.** `POST /api/assets` takes a multipart file into memory (capped at
-10MB). The type is decided by **magic bytes**, never the client's `Content-Type`
-or the filename — then the header is parsed a second time for dimensions,
-because the first check is a short prefix match that a text file beginning
-`GIF` sails straight through. Bytes are hashed with sha256; an identical hash
-for the same owner returns the existing asset instead of writing again. A
-unique partial index on `{ownerId, contentHash}` both serves that lookup and
-settles the race when two identical uploads land together.
-
-**Delivery.** `GET /img/:id` streams the original from R2 — piped, never
-buffered, so memory per request is flat regardless of file size. Query params
-(`w`, `h`, `format`, `q`) are validated, normalized into a canonical string, and
-hashed into a `transformHash`. That hash is the variant's identity, its cache
-key, and its ETag — valid because originals are immutable, which makes
-`assetId` + params deterministic.
-
-**Three caches, each answering a different question.**
-
-| Layer | Question | On a hit |
-| --- | --- | --- |
-| Browser | "do I already have these bytes?" | no request |
-| Nginx edge | "have I served this exact URL?" | no origin contact |
-| Variant store | "has this rendition ever been produced?" | no sharp |
-
-The edge stores whatever the origin's `Cache-Control` says, and nothing more —
-no `proxy_cache_valid` for 200s, no `proxy_ignore_headers`. That one decision
-buys a security property for free: private assets are sent `private, no-store`,
-so **Nginx never writes them to disk**, without the edge knowing anything about
-ownership.
-
-**Stampede protection at both layers.** A single-flight map in the origin
-collapses concurrent requests for the same uncached variant onto one promise;
-`proxy_cache_lock` does the same at the edge. Ten simultaneous requests for one
-cold image produce one transform, not ten.
-
-**Invalidation.** Open-source Nginx has no purge directive, so the origin
-deletes cache files directly, matching on the plaintext `KEY:` line inside each
-one. Scanning rather than hashing a URL to its filename is deliberate: the cache
-key contains the raw query string, so one variant occupies several entries and
-enumerating them is impossible.
-
-**Identity.** Clerk verifies the session server-side and `req.ownerId` is the
-resulting `userId` — nothing else in the application reads identity, so one
-middleware file is the entire trust boundary. There is no fallback owner, since
-a default would make every anonymous request valid. `/api/*` requires a session;
-`/img/:id` deliberately does not, because it is the CDN surface and an `<img>`
-tag cannot send an `Authorization` header.
-
-**Privacy.** Private assets need the owner's session or an HMAC-SHA256 signed
-URL whose payload covers the asset id, the canonical params, and an expiry — so
-a link for `?w=300` cannot be edited to `?w=1200`. That second path is what
-makes private images shareable at all, given `<img>` cannot authenticate.
-
-**Abuse limits.** Per-IP rate limits on uploads and `/img`, and a per-owner
-storage quota. `trust proxy` is an exact hop count and the edge overwrites
-`X-Forwarded-For`; with either half missing, a client can forge its IP and the
-limits evaporate.
-
-**Observability.** Every delivery is logged, with edge hits recovered from
-Nginx's own access log because they never reach the application. See
-[Analytics](#analytics-the-blind-spot-problem) — the part most worth talking
-about. Dashboard figures are scoped to the signed-in user.
-
-### What I would do next
+## What I would do next
 
 An **automated test suite** is the honest first answer: everything here was
 verified, but by hand, and the harnesses were thrown away each time. The bug
