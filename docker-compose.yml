@@ -1,0 +1,125 @@
+# Full local stack: MongoDB, the Express origin, and the Nginx edge cache.
+#
+#   docker compose up --build
+#
+# Compose reads the repo-root .env for the ${...} values below, so the R2
+# credentials come from the same file the non-Docker setup uses.
+#
+# Entry point is the edge on :8090. The origin is also published on :8787 so you
+# can hit it directly and compare — that is what makes the cache observable.
+
+services:
+  mongo:
+    image: mongo:8
+    restart: unless-stopped
+    volumes:
+      - mongo-data:/data/db
+    healthcheck:
+      test: ['CMD', 'mongosh', '--quiet', '--eval', "db.adminCommand('ping').ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 20s
+    # Not published by default. Uncomment to attach Compass or mongosh.
+    # ports:
+    #   - '27017:27017'
+
+  api:
+    build:
+      context: ./server
+    # Runs as the Nginx worker's uid (101) rather than the image's `node` user.
+    # Nginx creates its cache files 0600 and directories 0700 under uid 101, so
+    # nothing else can read or unlink them — and purging requires both. Both
+    # users are unprivileged; this only lines them up. Nginx cannot move to
+    # uid 1000 instead because its master needs root to bind :80.
+    user: '101:101'
+    # Bounded rather than unless-stopped: a bad .env makes this exit at boot,
+    # and an unbounded policy turns that into an endless restart loop that
+    # buries the actual error message.
+    restart: on-failure:3
+    depends_on:
+      mongo:
+        condition: service_healthy
+    environment:
+      NODE_ENV: production
+      PORT: '8787'
+      MONGO_URI: mongodb://mongo:27017/cdn
+
+      # In this stack the edge is the public entry point, so returned asset URLs
+      # must point at it rather than at the origin. This deliberately ignores
+      # PUBLIC_BASE_URL from .env, which describes the non-Docker setup.
+      PUBLIC_BASE_URL: http://localhost:${EDGE_PORT:-8090}
+
+      CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:5173}
+
+      # Passed through unvalidated on purpose. The `${VAR:?message}` form would
+      # fail-fast on `up`, but compose interpolates the whole file for every
+      # subcommand — so an incomplete .env would also break `logs`, `ps` and
+      # `down`, leaving no way to stop the stack. The origin already validates
+      # these at boot (server/src/config/env.js) with a clearer message; a
+      # missing value shows up as the api container exiting, visible in
+      # `docker compose logs api`.
+      R2_ACCOUNT_ID: ${R2_ACCOUNT_ID:-}
+      R2_ACCESS_KEY_ID: ${R2_ACCESS_KEY_ID:-}
+      R2_SECRET_ACCESS_KEY: ${R2_SECRET_ACCESS_KEY:-}
+      R2_BUCKET: ${R2_BUCKET:-}
+      R2_ENDPOINT: ${R2_ENDPOINT:-}
+
+      MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-10485760}
+      ALLOWED_MIME_TYPES: ${ALLOWED_MIME_TYPES:-image/jpeg,image/png,image/webp,image/gif,image/avif}
+      CLERK_SECRET_KEY: ${CLERK_SECRET_KEY:-}
+      CLERK_PUBLISHABLE_KEY: ${VITE_CLERK_PUBLISHABLE_KEY:-}
+
+      URL_SIGNING_SECRET: ${URL_SIGNING_SECRET:-}
+      SIGNED_URL_TTL_SECONDS: ${SIGNED_URL_TTL_SECONDS:-300}
+      OWNER_QUOTA_BYTES: ${OWNER_QUOTA_BYTES:-524288000}
+      RATE_LIMIT_UPLOADS_PER_HOUR: ${RATE_LIMIT_UPLOADS_PER_HOUR:-20}
+      RATE_LIMIT_TRANSFORMS_PER_HOUR: ${RATE_LIMIT_TRANSFORMS_PER_HOUR:-200}
+
+      # Where the edge writes its cache. The origin deletes files here to purge.
+      EDGE_CACHE_DIR: /var/cache/nginx/img
+      # The edge's access log, tailed to recover EDGE_HIT rows for the dashboard.
+      EDGE_ACCESS_LOG: /var/log/edge/access.log
+      # Exactly one proxy (the edge) sits in front of the origin.
+      TRUST_PROXY_HOPS: '1'
+    volumes:
+      # Same volume the edge mounts, so purge can remove cached entries. The
+      # edge needs to write it, so this cannot be :ro on that side — but the
+      # origin only ever unlinks, never serves, from here.
+      - edge-cache:/var/cache/nginx
+      # Read-only here: the edge writes the log, the origin only tails it.
+      - edge-logs:/var/log/edge:ro
+    ports:
+      # Bound to loopback, not 0.0.0.0. The origin trusts X-Forwarded-For from
+      # its proxy, so anything that can reach it directly can forge a client IP
+      # and get a fresh rate-limit bucket. It stays published because comparing
+      # edge against origin is the point of the demo — but only from this
+      # machine. Do not expose this port in a real deployment.
+      - '127.0.0.1:${ORIGIN_PORT:-8787}:8787'
+
+  edge:
+    image: nginx:1.27-alpine
+    restart: unless-stopped
+    depends_on:
+      api:
+        condition: service_healthy
+    volumes:
+      - ./edge/nginx.conf:/etc/nginx/nginx.conf:ro
+      - edge-cache:/var/cache/nginx
+      - edge-logs:/var/log/edge
+    ports:
+      - '${EDGE_PORT:-8090}:80'
+    healthcheck:
+      test: ['CMD', 'wget', '-qO-', 'http://127.0.0.1/edge-health']
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+
+volumes:
+  mongo-data:
+  # Named volume so the cache survives `docker compose restart`. Wipe it with
+  # `docker compose down -v` when you want a guaranteed-cold edge.
+  edge-cache:
+  # Shared so the origin can tail what the edge served without going upstream.
+  edge-logs:

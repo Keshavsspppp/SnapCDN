@@ -1,0 +1,27 @@
+{
+  "name": "cdn-server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Express API for the CDN-backed image delivery service",
+  "engines": {
+    "node": ">=20.19"
+  },
+  "scripts": {
+    "dev": "node --watch src/index.js",
+    "start": "node src/index.js"
+  },
+  "dependencies": {
+    "@aws-sdk/client-s3": "^3.1095.0",
+    "@clerk/express": "^2.1.47",
+    "cors": "^2.8.6",
+    "dotenv": "^17.4.2",
+    "express": "^5.2.1",
+    "express-rate-limit": "^8.6.1",
+    "file-type": "^22.0.1",
+    "image-size": "^2.0.2",
+    "mongoose": "^9.8.0",
+    "multer": "^2.2.0",
+    "sharp": "^0.35.3"
+  }
+}

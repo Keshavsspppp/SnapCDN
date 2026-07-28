@@ -1,0 +1,28 @@
+# Normalise to LF in the repository, and check out LF everywhere.
+#
+# This repo is developed on Windows but its files run on Linux: the shell
+# script executes in Git Bash and CI, and nginx.conf is bind-mounted into an
+# Alpine container. With core.autocrlf=true (the Windows default) a fresh clone
+# would rewrite them with CRLF, which makes bash fail on `\r` and can upset the
+# container configs. Pinning eol=lf keeps them runnable wherever they land.
+* text=auto eol=lf
+
+*.sh        text eol=lf
+*.mjs       text eol=lf
+*.js        text eol=lf
+*.jsx       text eol=lf
+*.json      text eol=lf
+*.yml       text eol=lf
+*.conf      text eol=lf
+*.md        text eol=lf
+Dockerfile  text eol=lf
+.env.example text eol=lf
+
+# Never touch binaries.
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.webp binary
+*.avif binary
+*.gif binary
+*.ico binary

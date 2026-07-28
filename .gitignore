@@ -1,0 +1,55 @@
+# --- dependencies ---
+node_modules/
+
+# --- build output ---
+dist/
+build/
+# Scratch build dirs (e.g. `vite build --outDir dist-probe`)
+dist-*/
+GETTING_STARTED.md
+DEPLOY_VERCEL_RENDER.md
+# --- secrets -------------------------------------------------------------
+# .env.example IS tracked; it is the template. Real values never are.
+.env
+.env.local
+.env.*.local
+server/.env
+server/.env.local
+server/.env.*.local
+
+# --- logs ---
+*.log
+npm-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# --- docker --------------------------------------------------------------
+# Mongo data and the Nginx cache live in named volumes, not the working tree,
+# so there is nothing to ignore for those. This covers a local compose override
+# and a bind-mounted cache dir if you ever swap the volume out for one.
+docker-compose.override.yml
+edge/cache/
+
+# --- deployment ----------------------------------------------------------
+# render/ and vercel.json ARE tracked — both platforms build from the repo.
+# What follows is only what the tooling leaves behind locally.
+.vercel/
+# Env files assembled to hand to `docker run --env-file` when testing the
+# Render image locally. These hold real credentials.
+*.env.tmp
+render.env*
+
+# --- editors / OS ---
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+
+# --- misc ---
+coverage/
+tmp/
+.claude
+# Throwaway seed/probe artifacts from local verification runs.
+seed.json
+seed-id.txt
