@@ -12,9 +12,11 @@ difference between **1.6 s and 3 ms**.
 `Node.js` · `Express 5` · `MongoDB` · `Cloudflare R2` · `sharp` · `Nginx` ·
 `React 19` · `Clerk` · `Docker`
 
-<!-- Add your deployed URL here once it is live:
-**[Live demo](https://your-project.vercel.app)**
--->
+**Live demo:** [https://snap-cdn-kohl.vercel.app/](https://snap-cdn-kohl.vercel.app/)
+(client, Vercel) — talks to the API at
+[https://snapcdn.onrender.com](https://snapcdn.onrender.com) (origin + edge,
+Render). First request against the Render instance may be slow if the service
+is spinning up from idle.
 
 **What it demonstrates —** three independent cache layers and the reasoning
 behind each, cache invalidation without a purge directive, stampede protection
@@ -27,7 +29,8 @@ itself can never see.
 > troubleshooting. This file covers architecture and the reasoning behind it.
 >
 > **Deploying?** [DEPLOY_VERCEL_RENDER.md](DEPLOY_VERCEL_RENDER.md) — client on
-> Vercel, everything else in one Render container.
+> Vercel, everything else in one Render container. This is exactly how the
+> live demo above is deployed.
 
 ---
 
@@ -73,7 +76,7 @@ created for.
 | 4     | Edge purge, signed private URLs, rate limits, storage quotas         | done        |
 | 5     | Request logging and the analytics dashboard                          | done        |
 | 6     | Clerk authentication and per-owner authorization                     | done        |
-| 7     | Deployment — Vercel + Render, and a self-hosted VPS path              | done        |
+| 7     | Deployment — Vercel + Render, and a self-hosted VPS path              | done — [live](https://snap-cdn-kohl.vercel.app/) |
 
 ---
 
@@ -377,7 +380,10 @@ Nginx created `0600`.
 ```
 
 **Production — Vercel + Render.** A Render disk attaches to a single service,
-so Nginx and Express share one container rather than one volume.
+so Nginx and Express share one container rather than one volume. This is the
+live topology behind the deployed demo:
+[snap-cdn-kohl.vercel.app](https://snap-cdn-kohl.vercel.app/) →
+[snapcdn.onrender.com](https://snapcdn.onrender.com).
 
 ```
    Browser ──► Vercel   static React build
@@ -519,7 +525,7 @@ cp .env.example .env
 Fill in `MONGO_URI` and the four `R2_*` values.
 
 | Variable               | Required | Default                 | Purpose                                              |
-| ---------------------- | -------- | ----------------------- | ---------------------------------------------------- |
+| ---------------------- | -------- | ----------------------- | ----------------------------------------------------- |
 | `MONGO_URI`            | yes      | —                       | MongoDB connection string                            |
 | `R2_ACCOUNT_ID`        | yes      | —                       | Cloudflare account id                                |
 | `R2_ACCESS_KEY_ID`     | yes      | —                       | R2 API token key id                                  |
@@ -556,7 +562,7 @@ node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
 Three more are read only by tooling, not by the server:
 
 | Variable              | Read by        | Default                 | Purpose                                     |
-| --------------------- | -------------- | ----------------------- | ------------------------------------------- |
+| --------------------- | -------------- | ------------------------ | -------------------------------------------- |
 | `EDGE_PORT`           | docker-compose | `8090`                  | Host port for the Nginx edge                |
 | `ORIGIN_PORT`         | docker-compose | `8787`                  | Host port the origin is published on        |
 | `VITE_DEV_API_TARGET` | vite.config.js | `http://localhost:8787` | Where the dev proxy sends `/api` and `/img` |
@@ -610,7 +616,7 @@ docker compose up --build
 Compose reads the same repo-root `.env` for the R2 credentials.
 
 | Service | URL                     | Role                                            |
-| ------- | ----------------------- | ----------------------------------------------- |
+| ------- | ------------------------ | ------------------------------------------------ |
 | `edge`  | <http://localhost:8090> | Nginx cache — **the entry point**               |
 | `api`   | <http://localhost:8787> | Express origin, published so you can compare    |
 | `mongo` | internal                | not published; uncomment the port to attach     |
@@ -644,6 +650,8 @@ open for public assets. See [Auth](#auth) below.
 The examples below use `:8787`, the origin. Running the Docker stack the entry
 point is the edge on `:8090` — same paths, same responses, plus the caching
 headers described in [How the caching flow works](#how-the-caching-flow-works).
+Against the live deployment, substitute
+`https://snapcdn.onrender.com` for the host.
 
 ### `POST /api/assets`
 
@@ -676,7 +684,7 @@ is *more* private than the upload asked for (see
 ```
 
 | Status | Cause                                                                        |
-| ------ | ---------------------------------------------------------------------------- |
+| ------ | ------------------------------------------------------------------------------ |
 | `400`  | No file, wrong field name, or empty file                                      |
 | `413`  | Over `MAX_UPLOAD_BYTES`, implausible pixel dimensions, or over the owner quota |
 | `415`  | Type not in the allowlist, or bytes don't parse as an image                   |
@@ -716,11 +724,11 @@ disk. The edge needs no concept of ownership for this to hold.
 ### `GET /img/:id?w=&h=&format=&q=` — transforms
 
 | Param    | Range                        | Notes                                       |
-| -------- | ---------------------------- | ------------------------------------------- |
-| `w`      | 1–4000                       | Optional; omit for auto                     |
-| `h`      | 1–4000                       | Optional; omit for auto                     |
-| `format` | `jpeg` `png` `webp` `avif`   | Omit to keep the source format              |
-| `q`      | 1–100                        | Only valid alongside `format`               |
+| -------- | ------------------------------ | ---------------------------------------------- |
+| `w`      | 1–4000                       | Optional; omit for auto                       |
+| `h`      | 1–4000                       | Optional; omit for auto                       |
+| `format` | `jpeg` `png` `webp` `avif`   | Omit to keep the source format                |
+| `q`      | 1–100                        | Only valid alongside `format`                 |
 
 ```bash
 curl -D- -o out.webp "http://localhost:8787/img/<assetId>?w=800&format=webp&q=75"
@@ -744,7 +752,7 @@ a typo'd `?w=800px` does not quietly bill you for the full-size image.
 Unrecognised params (`?utm_source=…`) are ignored and do not fragment the cache.
 
 | Status | Cause                                                              |
-| ------ | ------------------------------------------------------------------ |
+| ------ | ---------------------------------------------------------------------- |
 | `400`  | Param out of range, non-integer, repeated, or `q` without `format` |
 | `403`  | Private asset with an altered or expired signature                   |
 | `404`  | Unknown or deleted asset, **or a private asset with no signature**   |
@@ -1130,7 +1138,7 @@ curl -s -o /dev/null -D - "http://localhost:8090/img/<assetId>?w=400&format=webp
 Three independent signals:
 
 | Signal                                      | Meaning                                  |
-| ------------------------------------------- | ---------------------------------------- |
+| ---------------------------------------------- | -------------------------------------------- |
 | `X-Edge-Cache: MISS` → `HIT`                | Nginx served the second request          |
 | `X-Cache`                                   | origin variant cache, frozen when stored |
 | access log `upstream=-`                     | the request never reached Express        |
