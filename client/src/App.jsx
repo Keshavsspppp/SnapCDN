@@ -47,7 +47,7 @@ export default function App() {
       <header className="header">
         <div className="header__mark" aria-hidden="true" />
         <div className="header__text">
-          <h1 className="header__title">Image CDN</h1>
+          <h1 className="header__title">SnapCDN</h1>
           <p className="header__subtitle">
             Magic-byte validated, sha256 deduplicated, transformed on demand, cached at the edge.
           </p>

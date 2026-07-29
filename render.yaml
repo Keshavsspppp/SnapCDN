@@ -1,0 +1,81 @@
+# Render Blueprint — https://render.com/docs/blueprint-spec
+#
+# Use this instead of filling the "New Web Service" form by hand:
+#   Render dashboard -> New -> Blueprint -> select this repo
+#
+# It pins the three settings that are easy to get wrong in the form and fail
+# late, during the build or the first request:
+#
+#   dockerfilePath   the image lives in render/, not at the repo root
+#   dockerContext    must be the repo root — the Dockerfile COPYs from server/
+#   healthCheckPath  /health is mounted before the Clerk middleware on purpose,
+#                    so it answers even when auth is misconfigured
+#
+# Every value below is safe to commit. Secrets are declared with `sync: false`,
+# which tells Render to prompt for them in the dashboard and never read them
+# from this file.
+
+services:
+  - type: web
+    name: snapcdn
+    runtime: docker
+    plan: free
+    region: singapore
+    branch: main
+
+    dockerfilePath: ./render/Dockerfile
+    dockerContext: .
+
+    healthCheckPath: /health
+
+    envVars:
+      # --- Required: the process exits at boot without these -----------------
+      - key: MONGO_URI
+        sync: false # mongodb+srv://…/cdn?retryWrites=true&w=majority
+      - key: R2_ACCOUNT_ID
+        sync: false # the bare 32-char id, NOT the full r2.cloudflarestorage.com URL
+      - key: R2_ACCESS_KEY_ID
+        sync: false
+      - key: R2_SECRET_ACCESS_KEY
+        sync: false
+      - key: R2_BUCKET
+        sync: false # e.g. cdn-assets
+      - key: CLERK_SECRET_KEY
+        sync: false # sk_live_… — validated at boot to start with sk_
+      - key: VITE_CLERK_PUBLISHABLE_KEY
+        sync: false # pk_live_… — same value the Vercel client uses
+
+      # No default on purpose: a generated secret would invalidate every issued
+      # signed URL on restart and differ between instances. Render's
+      # generateValue produces one stable random value and stores it, which is
+      # exactly the behaviour needed here.
+      - key: URL_SIGNING_SECRET
+        generateValue: true
+
+      # --- Required in practice: the defaults are localhost ------------------
+      # Cannot be derived from the service — Render exposes the hostname but not
+      # the scheme, and this needs the full origin. Set it to this service's URL
+      # once Render assigns one: https://<service>.onrender.com
+      - key: PUBLIC_BASE_URL
+        sync: false
+      # The Vercel deployment's URL, exactly — scheme included, no trailing
+      # slash. Defaults to http://localhost:5173, which blocks every browser
+      # call from production.
+      - key: CORS_ORIGIN
+        sync: false
+
+    # Deliberately NOT set here, and not to be added in the dashboard either:
+    #
+    #   PORT              Render injects it; render/start.sh hands it to Nginx
+    #                     and moves the origin to a private 8787. Setting it
+    #                     makes both processes fight for one port.
+    #   NODE_ENV          already baked into render/Dockerfile as production.
+    #   EDGE_CACHE_DIR    baked in: /var/cache/nginx/img
+    #   EDGE_ACCESS_LOG   baked in: /var/log/edge/access.log
+    #   TRUST_PROXY_HOPS  baked in as 2 — Render's proxy sits in front of Nginx,
+    #                     so the client IP is two hops away. Lower it and every
+    #                     caller collapses into one rate-limit bucket.
+    #
+    # Everything else (MAX_UPLOAD_BYTES, OWNER_QUOTA_BYTES, the rate limits, the
+    # signed-URL TTLs, ANALYTICS_RETENTION_SECONDS) has a working default in
+    # server/src/config/env.js. Add them here only to change behaviour.

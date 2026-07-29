@@ -6,8 +6,6 @@ dist/
 build/
 # Scratch build dirs (e.g. `vite build --outDir dist-probe`)
 dist-*/
-GETTING_STARTED.md
-DEPLOY_VERCEL_RENDER.md
 # --- secrets -------------------------------------------------------------
 # .env.example IS tracked; it is the template. Real values never are.
 .env

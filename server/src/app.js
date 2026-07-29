@@ -59,7 +59,7 @@ export function createApp() {
   // lives instead.
   app.get('/', (_req, res) => {
     res.json({
-      service: 'image-cdn',
+      service: 'snapcdn',
       status: 'ok',
       description:
         'API only — there is no page here. Images are served from /img/:id; the interface is a separate deployment.',
@@ -70,7 +70,7 @@ export function createApp() {
         deliver: 'GET /img/:id?w=&h=&format=&q=',
         stats: 'GET /api/stats',
       },
-      docs: 'https://github.com/Keshavssppp/SnapCDN',
+      docs: 'https://github.com/Keshavsspppp/SnapCDN',
     });
   });
 
