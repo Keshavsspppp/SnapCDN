@@ -1,0 +1,28 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: |
+            server/package-lock.json
+            client/package-lock.json
+
+      - run: npm --prefix server ci
+      - run: npm --prefix server test
+
+      # No secrets needed: the tests stub their own config, and the client
+      # build only inlines VITE_ vars, none of which affect compilation.
+      - run: npm --prefix client ci
+      - run: npm --prefix client run build
